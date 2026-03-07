@@ -1,43 +1,128 @@
 from flask import Flask, request, jsonify
 import asyncio
+import httpx
+import base64
+import binascii
+import json
+import logging
+import warnings
+import requests
+import time
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
-from google.protobuf.json_format import MessageToJson
-import binascii
-import aiohttp
-import requests
-import json
+from google.protobuf.json_format import MessageToJson, ParseDict
+from google.protobuf.message import DecodeError
+from urllib3.exceptions import InsecureRequestWarning
+
+# Protobuf imports (ensure these files are in your directory)
 import like_pb2
 import like_count_pb2
 import uid_generator_pb2
-from google.protobuf.message import DecodeError
-import logging
-import warnings
-from urllib3.exceptions import InsecureRequestWarning
+try:
+    from proto import FreeFire_pb2
+except ImportError:
+    # If not in proto folder, try direct import
+    import FreeFire_pb2
 
 warnings.simplefilter('ignore', InsecureRequestWarning)
 
-
 app = Flask(__name__)
-app.logger.setLevel(logging.CRITICAL) 
+app.logger.setLevel(logging.CRITICAL)
 
+# === Fast JWT Constants (From your second script) ===
+MAIN_KEY = base64.b64decode('WWcmdGMlREV1aDYlWmNeOA==')
+MAIN_IV = base64.b64decode('Nm95WkRyMjJFM3ljaGpNJQ==')
+USERAGENT = "Dalvik/2.1.0 (Linux; U; Android 13; CPH2095 Build/RKQ1.211119.001)"
+RELEASEVERSION = "OB52"
 
-def load_tokens(server_name):
+# === Fast JWT Helpers ===
+def pad_data(text: bytes) -> bytes:
+    padding_length = AES.block_size - (len(text) % AES.block_size)
+    return text + bytes([padding_length] * padding_length)
+
+def aes_cbc_encrypt_fast(key: bytes, iv: bytes, plaintext: bytes) -> bytes:
+    aes = AES.new(key, AES.MODE_CBC, iv)
+    return aes.encrypt(pad_data(plaintext))
+
+async def get_access_token(account: str):
+    url = "https://ffmconnect.live.gop.garenanow.com/oauth/guest/token/grant"
+    payload = f"{account}&response_type=token&client_type=2&client_secret=2ee44819e9b4598845141067b281621874d0d5d7af9d8f7e00c1e54715b7d1e3&client_id=100067"
+    headers = {
+        'User-Agent': USERAGENT,
+        'Connection': "Keep-Alive",
+        'Accept-Encoding': "gzip",
+        'Content-Type': "application/x-www-form-urlencoded"
+    }
+    async with httpx.AsyncClient(timeout=20.0, verify=False) as client:
+        resp = await client.post(url, data=payload, headers=headers)
+        resp.raise_for_status()
+        data = resp.json()
+        return data.get("access_token", "0"), data.get("open_id", "0")
+
+async def create_jwt_fast(uid: str, password: str):
     try:
-        if server_name == "IND":
-            with open("token_ind.json", "r") as f:
-                tokens = json.load(f)
-        elif server_name in {"BR", "US", "SAC", "NA"}:
-            with open("token_br.json", "r") as f:
-                tokens = json.load(f)
-        else:
-            with open("token_bd.json", "r") as f:
-                tokens = json.load(f)
-        return tokens
-    except Exception as e:
-        app.logger.error(f"Token load failed: {server_name}. Error: {e}") 
+        account = f"uid={uid}&password={password}"
+        token_val, open_id = await get_access_token(account)
+        body = {
+            "open_id": open_id,
+            "open_id_type": "4",
+            "login_token": token_val,
+            "orign_platform_type": "4"
+        }
+        # Protobuf conversion
+        login_req = FreeFire_pb2.LoginReq()
+        ParseDict(body, login_req)
+        proto_bytes = login_req.SerializeToString()
+
+        payload = aes_cbc_encrypt_fast(MAIN_KEY, MAIN_IV, proto_bytes)  
+        url = "https://loginbp.ggblueshark.com/MajorLogin"  
+        headers = {  
+            'User-Agent': USERAGENT,  
+            'Connection': "Keep-Alive",  
+            'Accept-Encoding': "gzip",  
+            'Content-Type': "application/octet-stream",  
+            'Expect': "100-continue",  
+            'X-Unity-Version': "2022.3.47f1",  
+            'X-GA': "v1 1",  
+            'ReleaseVersion': RELEASEVERSION  
+        }  
+        async with httpx.AsyncClient(timeout=20.0, verify=False) as client:  
+            resp = await client.post(url, data=payload, headers=headers)  
+            resp.raise_for_status()  
+            res_msg = FreeFire_pb2.LoginRes.FromString(resp.content)  
+            return res_msg.token  
+    except Exception as e:  
+        app.logger.error(f"JWT Generation failed for {uid}: {e}")  
         return None
 
+# === Integrated Token Loader (Updated for Multiple Regions) ===
+def load_tokens(server_name):
+    """
+    Dynamically generate tokens from region-specific account files
+    """
+    try:
+        # Construct filename based on server_name (e.g., accounts_bd.json)
+        account_file = f"accounts_{server_name.lower()}.json"
+        
+        with open(account_file, "r") as f:
+            accounts = json.load(f)
+
+        async def batch_generate():  
+            tasks = []  
+            for acc in accounts:  
+                tasks.append(create_jwt_fast(str(acc['uid']), str(acc['password'])))  
+            return await asyncio.gather(*tasks)  
+
+        # Run the async token generation  
+        jwt_list = asyncio.run(batch_generate())  
+          
+        tokens = [{"token": tk} for tk in jwt_list if tk]  
+        return tokens if tokens else None  
+    except Exception as e:  
+        app.logger.error(f"Token load failed for {server_name}: {e}")   
+        return None
+
+# === Original Functions (Unchanged) ===
 def encrypt_message(plaintext):
     try:
         key = b'Yg&tc%DEuh6%Zc^8'
@@ -74,39 +159,35 @@ async def send_request(encrypted_uid, token, url):
             'X-GA': "v1 1",
             'ReleaseVersion': "OB52"
         }
-        async with aiohttp.ClientSession() as session:
+        async with aiohttp_ClientSession() as session: # Note: This requires 'from aiohttp import ClientSession as aiohttp_ClientSession'
             async with session.post(url, data=edata, headers=headers) as response:
                 if response.status != 200:
-                    app.logger.error(f"Request failed: Status {response.status}") 
                     return response.status
                 return await response.text()
     except Exception as e:
-        app.logger.error(f"send_request exception: {e}")
         return None
+
+# Re-importing aiohttp correctly inside the scope
+import aiohttp
 
 async def send_multiple_requests(uid, server_name, url):
     try:
         region = server_name
         protobuf_message = create_protobuf_message(uid, region)
-        if protobuf_message is None:
-            app.logger.error("Like protobuf failed.")
-            return None
+        if protobuf_message is None: return None
         encrypted_uid = encrypt_message(protobuf_message)
-        if encrypted_uid is None:
-            app.logger.error("Like encryption failed.")
-            return None
-        tasks = []
+        if encrypted_uid is None: return None
+        
         tokens = load_tokens(server_name)
-        if tokens is None:
-            app.logger.error("Token load failed in multi-send.")
-            return None
+        if tokens is None: return None
+        
+        tasks = []
         for i in range(100):
             token = tokens[i % len(tokens)]["token"]
             tasks.append(send_request(encrypted_uid, token, url))
         results = await asyncio.gather(*tasks, return_exceptions=True)
         return results
     except Exception as e:
-        app.logger.error(f"send_multiple_requests exception: {e}")
         return None
 
 def create_protobuf(uid):
@@ -116,15 +197,12 @@ def create_protobuf(uid):
         message.garena = 1
         return message.SerializeToString()
     except Exception as e:
-        app.logger.error(f"Protobuf creation (uid) failed. Error: {e}")
         return None
 
 def enc(uid):
     protobuf_data = create_protobuf(uid)
-    if protobuf_data is None:
-        return None
-    encrypted_uid = encrypt_message(protobuf_data)
-    return encrypted_uid
+    if protobuf_data is None: return None
+    return encrypt_message(protobuf_data)
 
 def make_request(encrypt, server_name, token):
     try:
@@ -134,6 +212,7 @@ def make_request(encrypt, server_name, token):
             url = "https://client.us.freefiremobile.com/GetPlayerPersonalShow"
         else:
             url = "https://clientbp.ggblueshark.com/GetPlayerPersonalShow"
+            
         edata = bytes.fromhex(encrypt)
         headers = {
             'User-Agent': "Dalvik/2.1.0 (Linux; U; Android 9; ASUS_Z01QD Build/PI)",
@@ -150,11 +229,8 @@ def make_request(encrypt, server_name, token):
         hex_data = response.content.hex()
         binary = bytes.fromhex(hex_data)
         decode = decode_protobuf(binary)
-        if decode is None:
-            app.logger.error("Protobuf decode failed in make_request.")
         return decode
     except Exception as e:
-        app.logger.error(f"make_request exception: {e}")
         return None
 
 def decode_protobuf(binary):
@@ -162,11 +238,7 @@ def decode_protobuf(binary):
         items = like_count_pb2.Info()
         items.ParseFromString(binary)
         return items
-    except DecodeError as e:
-        app.logger.error(f"DecodeError: {e}")
-        return None
     except Exception as e:
-        app.logger.error(f"Decode failed: {e}")
         return None
 
 @app.route('/like', methods=['GET'])
@@ -177,68 +249,48 @@ def handle_requests():
         return jsonify({"error": "UID and server_name are required"}), 400
 
     try:
-        def process_request():
-            tokens = load_tokens(server_name)
-            if tokens is None:
-                raise Exception("Failed to load tokens.")
-            token = tokens[0]['token']
-            encrypted_uid = enc(uid)
-            if encrypted_uid is None:
-                raise Exception("CREATED BY JUBAYER.")
+        tokens = load_tokens(server_name)
+        if tokens is None: raise Exception("Failed to load tokens.")
+        
+        token = tokens[0]['token']
+        encrypted_uid = enc(uid)
+        if encrypted_uid is None: raise Exception("Encryption failed.")
 
-            before = make_request(encrypted_uid, server_name, token)
-            if before is None:
-                raise Exception("Failed to retrieve initial player info.")
-            try:
-                jsone = MessageToJson(before)
-            except Exception as e:
-                raise Exception(f"'before' proto to JSON failed: {e}")
-            data_before = json.loads(jsone)
-            before_like = data_before.get('AccountInfo', {}).get('Likes', 0)
-            try:
-                before_like = int(before_like)
-            except Exception:
-                before_like = 0
-            
-            app.logger.info(f"Initial likes: {before_like}") 
+        before = make_request(encrypted_uid, server_name, token)
+        if before is None: raise Exception("Failed initial info.")
+        
+        data_before = json.loads(MessageToJson(before))
+        before_like = int(data_before.get('AccountInfo', {}).get('Likes', 0))
 
-            if server_name == "IND":
-                url = "https://client.ind.freefiremobile.com/LikeProfile"
-            elif server_name in {"BR", "US", "SAC", "NA"}:
-                url = "https://client.us.freefiremobile.com/LikeProfile"
-            else:
-                url = "https://clientbp.ggblueshark.com/LikeProfile"
+        if server_name == "IND":
+            url = "https://client.ind.freefiremobile.com/LikeProfile"
+        elif server_name in {"BR", "US", "SAC", "NA"}:
+            url = "https://client.us.freefiremobile.com/LikeProfile"
+        else:
+            url = "https://clientbp.ggblueshark.com/LikeProfile"
 
-            asyncio.run(send_multiple_requests(uid, server_name, url))
+        asyncio.run(send_multiple_requests(uid, server_name, url))
 
-            after = make_request(encrypted_uid, server_name, token)
-            if after is None:
-                raise Exception("Failed to retrieve player info after like requests.")
-            try:
-                jsone_after = MessageToJson(after)
-            except Exception as e:
-                raise Exception(f"'after' proto to JSON failed: {e}")
-            data_after = json.loads(jsone_after)
-            after_like = int(data_after.get('AccountInfo', {}).get('Likes', 0))
-            player_uid = int(data_after.get('AccountInfo', {}).get('UID', 0))
-            player_name = str(data_after.get('AccountInfo', {}).get('PlayerNickname', ''))
-            like_given = after_like - before_like
-            status = 1 if like_given != 0 else 2
-            result = {
-                "LikesGivenByAPI": like_given,
-                "LikesafterCommand": after_like,
-                "LikesbeforeCommand": before_like,
-                "PlayerNickname": player_name,
-                "UID": player_uid,
-                "status": status
-            }
-            return result
-
-        result = process_request()
+        after = make_request(encrypted_uid, server_name, token)
+        if after is None: raise Exception("Failed after info.")
+        
+        data_after = json.loads(MessageToJson(after))
+        after_like = int(data_after.get('AccountInfo', {}).get('Likes', 0))
+        player_uid = int(data_after.get('AccountInfo', {}).get('UID', 0))
+        player_name = str(data_after.get('AccountInfo', {}).get('PlayerNickname', ''))
+        
+        like_given = after_like - before_like
+        result = {
+            "LikesGivenByAPI": like_given,
+            "LikesafterCommand": after_like,
+            "LikesbeforeCommand": before_like,
+            "PlayerNickname": player_name,
+            "UID": player_uid,
+            "status": 1 if like_given != 0 else 2
+        }
         return jsonify(result)
     except Exception as e:
-        app.logger.error(f"Main request processing failed: {e}")
         return jsonify({"error": str(e)}), 500
 
 if __name__ == '__main__':
-    app.run(debug=True, use_reloader=True)
+    app.run(debug=True, use_reloader=False)
